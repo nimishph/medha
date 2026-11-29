@@ -39,6 +39,12 @@ fn default_kind() -> String {
 }
 
 impl EntityKey {
+    /// The TypeScript `entityKeyString` (`namespace\0kind\0id`): the order the TypeScript engine
+    /// lists and breaks ties in, so an empty namespace sorts first.
+    pub fn ts_key_string(&self) -> String {
+        format!("{}\u{0}{}\u{0}{}", self.namespace, self.kind, self.id)
+    }
+
     pub fn new(
         namespace: impl Into<String>,
         kind: impl Into<String>,

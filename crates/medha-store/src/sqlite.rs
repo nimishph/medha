@@ -280,7 +280,7 @@ impl StorePort for SqliteStore {
     fn list(&self) -> Result<Vec<EntityState>, StoreError> {
         self.assert_open("list")?;
         let mut states: Vec<EntityState> = self.projection.values().cloned().collect();
-        states.sort_by_key(|a| a.key.to_string_repr());
+        states.sort_by_key(|a| a.key.ts_key_string());
         Ok(states)
     }
 
@@ -288,7 +288,7 @@ impl StorePort for SqliteStore {
         self.assert_open("rebuild")?;
         self.projection = fold_log_with_registries(&self.log, Some(&self.registries));
         let mut states: Vec<EntityState> = self.projection.values().cloned().collect();
-        states.sort_by_key(|a| a.key.to_string_repr());
+        states.sort_by_key(|a| a.key.ts_key_string());
         Ok(states)
     }
 

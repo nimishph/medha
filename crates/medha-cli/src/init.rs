@@ -817,11 +817,14 @@ fn bootstrap_sqlite(
 }
 
 /// A `MedhaSnapshot` (TypeScript `Medha#backup`).
+/// A MedhaSnapshot of the store. `registries` are the host's, as `config.json` holds them; the
+/// snapshot carries them resolved, as the TypeScript store's registries are (`resolveRegistries`).
 pub fn snapshot_of<S: medha::store::StorePort>(
     engine: &medha::MedhaEngine<S>,
     registries: &Value,
     now: i64,
 ) -> Res<Value> {
+    let registries = &resolve_registries(registries);
     let mut meta = Map::new();
     for key in [LAST_SWEEP_META_KEY, "audit:removedEpisodes"] {
         if let Some(v) = engine.store().get_meta(key)? {

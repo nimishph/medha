@@ -10,10 +10,22 @@ pub struct PackCandidate {
     pub key: EntityKey,
     pub hint: TrustHint,
     pub cost: usize,
-    #[serde(default)]
+    /// Left out when false, as the TypeScript candidate leaves out an unset `mandatory`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mandatory: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<serde_json::Value>,
+    /// The entity's definition targets, when a context filter is in play (TypeScript
+    /// `contextTargets` on the candidate).
+    #[serde(
+        default,
+        rename = "contextTargets",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_targets: Option<serde_json::Value>,
+    /// The targets do not match the context filter: the packer rejects the candidate first.
+    #[serde(skip)]
+    pub context_excluded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +111,7 @@ impl Mulberry32 {
 }
 
 fn compare_key(a: &EntityKey, b: &EntityKey) -> std::cmp::Ordering {
-    a.to_string_repr().cmp(&b.to_string_repr())
+    a.ts_key_string().cmp(&b.ts_key_string())
 }
 
 fn uncertainty_of(hint: &TrustHint) -> f64 {
@@ -146,6 +158,10 @@ pub fn pack_entities(
 
     for c in candidates {
         let status = c.hint.status;
+        if c.context_excluded {
+            rejected.push(c.clone());
+            continue;
+        }
         if status == LifecycleStatus::Quarantined && !policy.allow_quarantined {
             rejected.push(c.clone());
             continue;

@@ -297,8 +297,10 @@ pub fn evaluate_policy_latch(
                     recommendation: PolicyLatchRecommendation::EscalateToHuman,
                     reason: PolicyLatchReason::BranchUntrusted,
                     explanation: format!(
-                        "Decision branch '{}' ({}) has latched status '{:?}'.",
-                        matched.kase.id, matched.kase.condition, matched.status
+                        "Decision branch '{}' ({}) has latched status '{}'.",
+                        matched.kase.id,
+                        matched.kase.condition,
+                        format!("{:?}", matched.status).to_lowercase()
                     ),
                     trust: matched.trust,
                     status: matched.status,
@@ -496,8 +498,10 @@ pub fn evaluate_policy_latch(
             recommendation: PolicyLatchRecommendation::Proceed,
             reason: PolicyLatchReason::Approved,
             explanation: format!(
-                "Entity '{}' is {:?} with trust {:.3}.",
-                input.key.id, state.status, current_trust
+                "Entity '{}' is {} with trust {:.3}.",
+                input.key.id,
+                format!("{:?}", state.status).to_lowercase(),
+                current_trust
             ),
             trust: current_trust,
             status: state.status,
@@ -514,8 +518,9 @@ pub fn evaluate_policy_latch(
         recommendation: PolicyLatchRecommendation::Block,
         reason: PolicyLatchReason::EntityUntrusted,
         explanation: format!(
-            "Entity '{}' is in status '{:?}' (untrusted).",
-            input.key.id, state.status
+            "Entity '{}' is in status '{}' (untrusted).",
+            input.key.id,
+            format!("{:?}", state.status).to_lowercase()
         ),
         trust: current_trust,
         status: state.status,

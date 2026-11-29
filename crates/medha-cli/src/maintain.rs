@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use medha::store::{Episode, EpisodePayload, StorePort};
+use medha::store::StorePort;
 use medha::MedhaEngine;
 use serde_json::{json, Value};
 
@@ -103,43 +103,35 @@ pub fn compact<S: StorePort>(
     now: i64,
 ) -> Res<Value> {
     let older_than = older_than_days(older_than)?;
-    let before: Vec<Episode> = engine.store().episodes(None, None)?;
-    engine.compact_older_than(now, older_than)?;
-    let after: Vec<Episode> = engine.store().episodes(None, None)?;
-    // Compaction folds a prefix of the log into baselines, so the folded episodes are the first
-    // `before - (after - new baselines)` of the old log.
-    let count_baselines = |log: &[Episode]| {
-        log.iter()
-            .filter(|e| matches!(e.payload, EpisodePayload::Baseline { .. }))
-            .count()
-    };
-    let baselines = count_baselines(&after).saturating_sub(count_baselines(&before));
-    let folded_n = before
-        .len()
-        .saturating_sub(after.len().saturating_sub(baselines));
-    let folded = &before[..folded_n.min(before.len())];
-    let mut entities: Vec<String> = Vec::new();
-    for e in folded {
-        let k = e.key.to_string_repr();
-        if !entities.contains(&k) {
-            entities.push(k);
-        }
-    }
-    let compacted = match (folded.first(), folded.last()) {
-        (Some(a), Some(b)) => json!({ "from": a.seq, "to": b.seq }),
-        _ => Value::Null,
-    };
     let days = older_than.unwrap_or(DEFAULT_FOLD_DAYS);
+    let report = compact_days(engine, days, now)?;
     Ok(json!({
         "home": home,
         "asOf": now,
         "report": {
-            "compacted": compacted,
-            "baselinesWritten": baselines,
-            "remainingEpisodes": after.len(),
-            "entities": entities.len(),
+            "compacted": report["compacted"],
+            "baselinesWritten": report["baselinesWritten"],
+            "remainingEpisodes": report["remainingEpisodes"],
+            "entities": report["entities"],
             "olderThanDays": days as i64,
         },
+    }))
+}
+
+/// Fold episodes older than `days` (already validated) into baselines: `{ compacted,
+/// baselinesWritten, remainingEpisodes, foldedEntities }`.
+pub fn compact_days<S: StorePort>(engine: &mut MedhaEngine<S>, days: f64, now: i64) -> Res<Value> {
+    let report = engine.compact_older_than(now, Some(days))?;
+    let compacted = match report.folded {
+        Some((from, to)) => json!({ "from": from, "to": to }),
+        None => Value::Null,
+    };
+    // As the TypeScript CompactionReport: the log after, and the entities the store holds.
+    Ok(json!({
+        "compacted": compacted,
+        "baselinesWritten": report.baselines_written,
+        "remainingEpisodes": report.after_count,
+        "entities": engine.store().list()?.len(),
     }))
 }
 
@@ -256,7 +248,7 @@ pub fn restore<S: StorePort>(
     let snapshot = read_snapshot_file(path)?;
     let before = engine.store().episodes(None, None)?.len();
     let episodes = snapshot.episodes.unwrap_or_default();
-    let replaced = engine.store_mut().replace_log(&episodes)?;
+    engine.store_mut().replace_log(&episodes)?;
     if let Some(meta) = snapshot.meta {
         for (k, v) in meta {
             engine.store_mut().set_meta(&k, &v)?;
@@ -266,7 +258,8 @@ pub fn restore<S: StorePort>(
         "home": home,
         "asOf": now,
         "path": path,
-        "restored": { "from": replaced.from, "to": replaced.to },
+        // The seqs replaced: { from: 0, to: -1 } when the store was empty, as in TypeScript.
+        "restored": { "from": 0, "to": before as i64 - 1 },
         "episodes": { "before": before, "after": episodes.len() },
     }))
 }

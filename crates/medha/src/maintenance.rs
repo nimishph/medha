@@ -29,6 +29,12 @@ pub struct CompactionReport {
     pub before_count: usize,
     pub after_count: usize,
     pub removed_count: usize,
+    /// The seqs folded into baselines (TypeScript `compacted`), `None` when nothing was older.
+    #[serde(default)]
+    pub folded: Option<(u64, u64)>,
+    /// How many baseline episodes the fold wrote.
+    #[serde(default)]
+    pub baselines_written: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -124,7 +124,11 @@ pub struct ContextTargets {
 }
 
 /// A host-authored definition (title, rationale, tags, context targets). Never evidential.
+///
+/// `contextTargets` as the TypeScript engine writes it; `context_targets` (what earlier Rust builds
+/// wrote) still reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EntityDefinition {
     pub title: String,
     pub rationale: String,

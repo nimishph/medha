@@ -6,10 +6,10 @@ mod args;
 pub mod failure;
 mod help;
 pub mod home_store;
-mod init;
+pub mod init;
 mod issue;
-mod keys;
-mod maintain;
+pub mod keys;
+pub mod maintain;
 mod mcp;
 mod mcp_config;
 pub mod mcp_shapes;
@@ -17,7 +17,7 @@ mod pack;
 mod params;
 mod policy;
 mod primer;
-mod read;
+pub mod read;
 pub mod render;
 pub mod signing;
 mod sync_view;
@@ -968,7 +968,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             MaintainAction::Backup(backup_args) => {
                 let path = backup_args.resolved_path().unwrap_or("").to_string();
-                let registries = serde_json::to_value(&config.registries)?;
+                // The host's registries as config.json holds them (snapshot_of resolves them).
+                let registries = fs::read_to_string(home_dir.join(CONFIG_FILE))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .map(|c| c["registries"].clone())
+                    .unwrap_or_else(|| serde_json::json!({}));
                 let report = maintain::backup(&engine, &home_str, &registries, &path, now)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&report)?);

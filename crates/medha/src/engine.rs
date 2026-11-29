@@ -1922,6 +1922,8 @@ impl<S: StorePort> MedhaEngine<S> {
                 before_count,
                 after_count: before_count,
                 removed_count: 0,
+                folded: None,
+                baselines_written: 0,
             });
         }
         let (prefix, suffix) = eps.split_at(border);
@@ -2017,6 +2019,7 @@ impl<S: StorePort> MedhaEngine<S> {
         }
 
         let after_count = new_eps.len();
+        let folded = Some((prefix[0].seq, max_prefix_seq));
         self.store.replace_log(&new_eps)?;
         self.store.rebuild()?;
 
@@ -2024,6 +2027,8 @@ impl<S: StorePort> MedhaEngine<S> {
             before_count,
             after_count,
             removed_count: before_count.saturating_sub(after_count),
+            folded,
+            baselines_written: offset as usize,
         })
     }
 
@@ -2110,17 +2115,27 @@ impl<S: StorePort> MedhaEngine<S> {
                     continue;
                 }
             }
-            if let Some(f) = filter {
-                let targets = definitions
-                    .get(&state.key.to_string_repr())
-                    .cloned()
-                    .flatten();
-                if !matches_context_targets(targets.as_ref(), f) {
-                    continue;
-                }
-            }
+            // With a context filter, an entity whose definition targets do not match is still a
+            // candidate: the packer rejects it (TypeScript packEntities), and says so.
+            let targets = definitions
+                .get(&state.key.to_string_repr())
+                .cloned()
+                .flatten();
+            let context_excluded = match (filter, &targets) {
+                (Some(f), Some(t)) => !matches_context_targets(Some(t), f),
+                _ => false,
+            };
+            let context_targets = match &targets {
+                Some(t) => Some(serde_json::to_value(t)?),
+                None => None,
+            };
             let hint = self.hint(&state.key, now)?;
-            let key_str_len = state.key.to_string_repr().len();
+            // The TypeScript default estimator: its NUL-separated key string, in UTF-16 units.
+            let key_str_len = [&state.key.namespace, &state.key.kind, &state.key.id]
+                .iter()
+                .map(|p| p.encode_utf16().count())
+                .sum::<usize>()
+                + 2;
             let cost = std::cmp::max(10, key_str_len.div_ceil(3) + 20);
             candidates.push(PackCandidate {
                 key: state.key,
@@ -2128,6 +2143,8 @@ impl<S: StorePort> MedhaEngine<S> {
                 cost,
                 mandatory: false,
                 payload: None,
+                context_targets,
+                context_excluded,
             });
         }
 

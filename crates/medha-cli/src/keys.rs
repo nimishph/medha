@@ -539,8 +539,29 @@ fn run_adopt(
     engine: &mut MedhaEngine<crate::home_store::HomeStore>,
     json_out: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let report = adopt(engine, crate::clock_now())?;
+    let folded = &report["folded"];
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if folded.is_null() {
+        println!("nothing to adopt");
+    } else {
+        println!(
+            "adopted seq {}..{} into {} signed baseline(s); {} episode(s) in the log",
+            folded["from"], folded["to"], report["baselinesWritten"], report["remainingEpisodes"]
+        );
+    }
+    Ok(())
+}
+
+/// Fold the whole log into baselines signed by the home's key (`medha keys adopt`, the TypeScript
+/// `adopt`): `{ baselinesWritten, folded, remainingEpisodes }`. A baseline that will not verify
+/// puts the original log back, so adoption either completes or leaves the store as it was.
+pub fn adopt(
+    engine: &mut MedhaEngine<crate::home_store::HomeStore>,
+    now: i64,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     engine.store().require_signer()?;
-    let now = crate::clock_now();
     let before = engine.store().episodes(None, None)?;
     engine.compact(now)?;
     // Signing happens after the compaction is written, so a baseline that will not verify puts
@@ -559,20 +580,9 @@ fn run_adopt(
         }
         _ => serde_json::Value::Null,
     };
-    let report = serde_json::json!({
+    Ok(serde_json::json!({
         "baselinesWritten": baselines,
         "folded": folded,
         "remainingEpisodes": remaining,
-    });
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if folded.is_null() {
-        println!("nothing to adopt");
-    } else {
-        println!(
-            "adopted seq {}..{} into {} signed baseline(s); {} episode(s) in the log",
-            folded["from"], folded["to"], baselines, remaining
-        );
-    }
-    Ok(())
+    }))
 }
