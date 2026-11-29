@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use medha::config::MedhaConfig;
 use medha::core::types::{Anchor, EntityKey};
-use medha::store::{EntityDefinition, StoreRegistries};
+use medha::store::{EntityDefinition, StorePort, StoreRegistries};
 use medha::{GuardInput, MedhaEngine, RecordInput};
 use medha_cli::failure::{self, Failure};
 use medha_cli::home_store::HomeStore;
@@ -96,7 +96,9 @@ impl Task for Call {
 fn envelope(result: Res<Value>) -> Value {
     match result {
         Ok(value) => json!({ "ok": true, "value": value }),
-        Err(err) => json!({ "ok": false, "error": failure::classify(err.as_ref()).to_json() }),
+        Err(err) => {
+            json!({ "ok": false, "error": failure::classify_engine(err.as_ref()).to_json() })
+        }
     }
 }
 
@@ -315,6 +317,186 @@ fn engine_op(engine: &mut Engine, op: &str, args: &Value) -> Res<Value> {
             let now = now_of(args)?;
             let res = engine.define_entity(&key, definition.clone(), now)?;
             Ok(json!({ "episode": res.episode, "definition": definition }))
+        }
+        // ProposeOutcome: the hint's own fields, plus hint, state, episode, promoted,
+        // promotionReason and provenances.
+        "propose" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Proposal {
+                key: Option<EntityKey>,
+                kind: Option<String>,
+                id: Option<String>,
+                namespace: Option<String>,
+                description: Option<String>,
+                evidence_refs: Option<Vec<String>>,
+                anchor: Option<Anchor>,
+                provenance: Option<String>,
+                theta0: Option<f64>,
+                author: Option<String>,
+                at: Option<f64>,
+                note: Option<String>,
+            }
+            let p: Proposal = arg(args, "proposal")?;
+            let now = now_of(args)?;
+            let options: Value = args.get("options").cloned().unwrap_or(Value::Null);
+            let key = match p.key {
+                Some(key) => key,
+                None => EntityKey::new(
+                    p.namespace.as_deref().unwrap_or(""),
+                    p.kind.as_deref().unwrap_or("rule"),
+                    p.id.as_deref().unwrap_or(""),
+                ),
+            };
+            let provenance = p
+                .provenance
+                .or_else(|| options["provenance"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "propose".to_string());
+            let author = options["author"].as_str().map(str::to_string).or(p.author);
+            let at = p.at.map(|a| a as i64).unwrap_or(now);
+            let outcome = engine.propose_with(medha::ProposeInput {
+                key: key.clone(),
+                provenance,
+                theta0: p.theta0,
+                description: p.description,
+                evidence_refs: p.evidence_refs,
+                author,
+                note: p.note,
+                anchor: p.anchor,
+                at,
+            })?;
+            let hint = ts_view::hint(engine, &key, now)?;
+            let mut out = hint.clone();
+            out["hint"] = hint;
+            if let Some(state) = &outcome.appended.state {
+                out["state"] = serde_json::to_value(state)?;
+            }
+            out["episode"] = serde_json::to_value(&outcome.appended.episode)?;
+            out["promoted"] = json!(outcome.promoted);
+            if !outcome.promotion_reason.is_empty() {
+                out["promotionReason"] = json!(outcome.promotion_reason);
+            }
+            out["provenances"] = json!(outcome.provenances);
+            Ok(out)
+        }
+        // { episode, caseId }.
+        "decision" => {
+            let key: EntityKey = arg(args, "key")?;
+            let input: Value = args.get("input").cloned().unwrap_or(Value::Null);
+            let now = now_of(args)?;
+            let case_id = input["caseId"].as_str().map(str::to_string);
+            let create = match input["mode"].as_str() {
+                Some(mode) => mode == "create",
+                None => case_id.is_none(),
+            };
+            let decision = serde_json::from_value(input["decision"].clone()).map_err(|e| {
+                Box::new(Failure::invalid("decision", "a decision", e)) as Box<dyn Error>
+            })?;
+            let (appended, case_id) = engine.decision_with(medha::DecisionInput {
+                key,
+                case_id,
+                create,
+                parent_id: input["parentId"].as_str().map(str::to_string),
+                detach: input["detach"].as_bool() == Some(true),
+                condition: input["condition"].as_str().unwrap_or("").to_string(),
+                decision,
+                author: opt(args, "author")?,
+                at: now,
+            })?;
+            Ok(json!({ "episode": appended.episode, "caseId": case_id }))
+        }
+        // EvidentialHint, or null when the entity is unknown (logged, no effect).
+        "override" => {
+            let key: EntityKey = arg(args, "key")?;
+            let action: String = arg(args, "action")?;
+            let reason: String = arg(args, "reason")?;
+            let now = now_of(args)?;
+            require_kind(engine, &key)?;
+            let status = match action.as_str() {
+                "retire" => medha::core::types::LifecycleStatus::Retired,
+                "quarantine" => medha::core::types::LifecycleStatus::Quarantined,
+                "restore" => medha::core::types::LifecycleStatus::Probation,
+                other => {
+                    return Err(Box::new(Failure::invalid(
+                        "action",
+                        "'retire' | 'quarantine' | 'restore'",
+                        other,
+                    )))
+                }
+            };
+            let res = engine.override_status(&key, status, &reason, now)?;
+            match res.state {
+                None => Ok(Value::Null),
+                Some(_) => Ok(ts_view::hint(engine, &key, now)?),
+            }
+        }
+        // { episode, state?, hint, lifted? }.
+        "retract" => {
+            let seq: f64 = arg(args, "targetSeq")?;
+            if seq.fract() != 0.0 || seq < 0.0 {
+                return Err(Box::new(Failure::invalid(
+                    "targetSeq",
+                    "a non-negative integer",
+                    seq,
+                )));
+            }
+            let reason: String = arg(args, "reason")?;
+            let now = now_of(args)?;
+            let key: Option<EntityKey> = opt(args, "key")?;
+            let res = engine.retract_checked_by(
+                seq as u64,
+                &reason,
+                now,
+                key.as_ref(),
+                opt(args, "author")?,
+            )?;
+            let target = res.appended.episode.key.clone();
+            let mut out = json!({
+                "episode": res.appended.episode,
+                "hint": ts_view::hint(engine, &target, now)?,
+            });
+            if let Some(state) = &res.appended.state {
+                out["state"] = serde_json::to_value(state)?;
+            }
+            if let Some(lifted) = &res.lifted {
+                out["lifted"] = serde_json::to_value(lifted)?;
+            }
+            Ok(out)
+        }
+        // { removed, remainingCount }.
+        "removeEpisode" => {
+            let seq: f64 = arg(args, "seq")?;
+            if seq.fract() != 0.0 || seq < 0.0 {
+                return Err(Box::new(Failure::invalid(
+                    "seq",
+                    "a non-negative integer",
+                    seq,
+                )));
+            }
+            let reason: Option<String> = opt(args, "reason")?;
+            if let Some(r) = reason.as_deref().filter(|r| r.trim().is_empty()) {
+                return Err(Box::new(Failure::invalid(
+                    "reason",
+                    "a non-empty string",
+                    r,
+                )));
+            }
+            let episodes = engine.store().episodes(None, None)?;
+            if !episodes.iter().any(|e| e.seq == seq as u64) {
+                return Ok(json!({ "removed": false, "remainingCount": episodes.len() }));
+            }
+            let now = now_of(args)?;
+            engine.remove_episode_with_audit(seq as u64, opt(args, "author")?, reason, now)?;
+            let remaining = engine.store().episodes(None, None)?.len();
+            Ok(json!({ "removed": true, "remainingCount": remaining }))
+        }
+        // RemovedEpisodeRecord[].
+        "removedEpisodes" => {
+            let raw = engine.store().get_meta(Engine::REMOVED_EPISODES_META_KEY)?;
+            Ok(raw
+                .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                .filter(Value::is_array)
+                .unwrap_or_else(|| json!([])))
         }
         other => Err(Box::new(
             Failure::new(
