@@ -145,6 +145,13 @@ function step(rng: SeededRng, i: number, now: number, seqs: number): Step {
       title: `title ${i}`,
       rationale: `why ${i}`,
       ...maybe(rng, 0.5, { tags: ['x', 'y'] }),
+      ...maybe(rng, 0.5, {
+        contextTargets: {
+          ...maybe(rng, 0.7, { files: [pick(rng, ['src/**/*.ts', 'docs/*.md', '*.rs'])] }),
+          ...maybe(rng, 0.5, { languages: [pick(rng, ['typescript', 'rust'])] }),
+          ...maybe(rng, 0.5, { keywords: [pick(rng, ['deploy', 'test'])] }),
+        },
+      }),
     };
     return {
       label: 'define',
@@ -260,6 +267,216 @@ async function pair(): Promise<{ medha: Medha; engine: NapiEngine }> {
   return { medha, engine };
 }
 
+/** The first path where two JSON values differ, with both sides, for a readable failure. */
+function firstDiff(a: unknown, b: unknown, path = ''): string {
+  if (Bun.deepEquals(a, b)) return '';
+  if (typeof a === 'object' && a !== null && typeof b === 'object' && b !== null) {
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    for (const k of keys) {
+      const d = firstDiff(
+        (a as Record<string, unknown>)[k],
+        (b as Record<string, unknown>)[k],
+        `${path}.${k}`,
+      );
+      if (d !== '') return d;
+    }
+  }
+  return `${path || '(root)'}: native ${JSON.stringify(a)} vs typescript ${JSON.stringify(b)}`;
+}
+
+/** Every read the binding answers, against the TypeScript engine, with a spread of options. */
+async function reads(
+  medha: Medha,
+  engine: NapiEngine,
+  keys: readonly EntityKey[],
+  now: number,
+  rng: SeededRng,
+): Promise<void> {
+  const context = { now };
+  const same = async (label: string, actual: Promise<Outcome>, expected: Promise<Outcome>) => {
+    const [a, e] = await Promise.all([actual, expected]);
+    expect(Bun.deepEquals(a, e) ? 'same' : `${label} differs at ${firstDiff(a, e)}`).toBe('same');
+    expect(a).toEqual(e);
+  };
+
+  for (const limit of [undefined, 1, 3, 0]) {
+    const options = limit === undefined ? {} : { limit };
+    await same(
+      `drift ${JSON.stringify(options)}`,
+      rs(engine, 'drift', { now, ...options }),
+      ts(() => medha.drift(context, options)),
+    );
+  }
+
+  // Every distinct key the script touched (a small space: namespaces x kinds x ids).
+  const distinct = [...new Map(keys.map((k) => [JSON.stringify(k), k])).values()];
+  for (const key of distinct) {
+    const signal = pick(rng, SIGNALS);
+    await same(
+      `simulate ${JSON.stringify(key)} ${signal}`,
+      rs(engine, 'simulate', { key, signal, now }),
+      ts(() => medha.simulate(key, signal, context)),
+    );
+  }
+
+  for (const slots of [0, 1, 3, 10]) {
+    const seed = Math.floor(rng() * 1000);
+    await same(
+      `explore slots=${slots} seed=${seed}`,
+      rs(engine, 'explore', { candidates: keys, policy: { slots, seed }, now }),
+      ts(() => medha.explore(keys, { slots, seed }, context)),
+    );
+  }
+
+  const packs = [
+    { budget: 0 },
+    { budget: 120 },
+    { budget: 500, seed: 7 },
+    { budget: 500, seed: 3, explorationRatio: 0.5 },
+    { budget: 2000, kind: 'rule' },
+    { budget: 2000, allowQuarantined: true, allowRetired: true },
+    { budget: 300, minTrust: 0.2 },
+    { budget: 2000, ids: ['a', 'c'] },
+    { budget: -1 },
+  ];
+  for (const options of packs) {
+    await same(
+      `pack ${JSON.stringify(options)}`,
+      rs(engine, 'pack', { options, now }),
+      ts(() => medha.pack(options, context)),
+    );
+  }
+
+  const filters = [
+    { files: ['src/engine.ts'] },
+    { languages: ['rust'] },
+    { query: 'how do we deploy' },
+    { files: ['docs/intro.md'], languages: ['typescript'] },
+    {},
+  ];
+  for (const filter of filters) {
+    for (const options of [{}, { budget: 100, kind: 'rule' }]) {
+      await same(
+        `hintsForContext ${JSON.stringify(filter)} ${JSON.stringify(options)}`,
+        rs(engine, 'hintsForContext', { filter, options, now }),
+        ts(() => medha.hintsForContext(filter, options, context)),
+      );
+    }
+  }
+
+  for (const options of [{}, { minFailures: 1 }, { minFailures: 2, limit: 1 }, { kind: 'rule' }]) {
+    await same(
+      `detectPitfalls ${JSON.stringify(options)}`,
+      rs(engine, 'detectPitfalls', { options, now }),
+      ts(() => medha.detectPitfalls(options, context)),
+    );
+  }
+
+  const trajectory = {
+    id: 'inc-1',
+    title: 'Deploy broke the cache',
+    resolved: true,
+    commitSha: 'abc123',
+    lessons: [
+      { id: 'warm-cache', text: 'Warm the cache before switching traffic', kind: 'rule' },
+      { id: 'roll-back', text: 'Roll back on error rate' },
+    ],
+  };
+  await same(
+    'distillTrajectory',
+    rs(engine, 'distillTrajectory', { trajectory, options: {}, now }),
+    ts(() => medha.distillTrajectory(trajectory, {}, context)),
+  );
+
+  for (const key of distinct) {
+    const input = {
+      key,
+      ...maybe(rng, 0.5, { action: pick(rng, ['deploy', 'apply', 'ignore']) }),
+      ...maybe(rng, 0.3, { author: pick(rng, ['human:ann', 'agent:x']) }),
+      ...maybe(rng, 0.3, { minTrust: pick(rng, [0.1, 0.5]) }),
+      ...maybe(rng, 0.3, { context: { branch: 'main' } }),
+    };
+    await same(
+      `policyLatch ${JSON.stringify(input)}`,
+      rs(engine, 'policyLatch', { input, now }),
+      ts(() => medha.policyLatch(input as never, context)),
+    );
+  }
+}
+
+/** Maintenance: preflight, backup, a restore of it, compaction, adoption. */
+async function maintenance(medha: Medha, engine: NapiEngine, now: number): Promise<void> {
+  const context = { now };
+  const same = async (label: string, actual: Outcome, expected: Outcome) => {
+    expect(
+      Bun.deepEquals(actual, expected)
+        ? 'same'
+        : `${label} differs at ${firstDiff(actual, expected)}`,
+    ).toBe('same');
+  };
+  await same(
+    'preflight',
+    await rs(engine, 'preflight', { now }),
+    await ts(() => medha.preflight(context)),
+  );
+  // Meta values are JSON text each engine parses; compare what they hold, not their key order.
+  const parsedMeta = (o: Outcome): Outcome => {
+    if (!('value' in o)) return o;
+    const v = o.value as { snapshot: { meta: Record<string, string> } };
+    const meta = Object.fromEntries(
+      Object.entries(v.snapshot.meta).map(([k, text]) => [k, JSON.parse(text)]),
+    );
+    return { value: { snapshot: { ...v.snapshot, meta } } };
+  };
+  const backup = await ts(() => medha.backup(context));
+  await same('backup', parsedMeta(await rs(engine, 'backup', { now })), parsedMeta(backup));
+
+  // The TypeScript backup, restored into a fresh engine of each kind.
+  if ('value' in backup) {
+    const source = (backup.value as { snapshot: unknown }).snapshot;
+    const { medha: medha2, engine: engine2 } = await pair();
+    await same(
+      'restore',
+      await rs(engine2, 'restore', { source }),
+      await ts(() => medha2.restore(source)),
+    );
+    await same(
+      'list after restore',
+      await rs(engine2, 'list', { now }),
+      await ts(async () => (await medha2.list({}, context)).items),
+    );
+  }
+  await same(
+    'restore of a non-snapshot',
+    await rs(engine, 'restore', { source: 42 }),
+    await ts(() => medha.restore(42)),
+  );
+
+  for (const options of [
+    { olderThan: 365 },
+    { olderThan: 7 },
+    { olderThan: 0.5 },
+    {},
+    { olderThan: -1 },
+  ]) {
+    await same(
+      `compact ${JSON.stringify(options)}`,
+      await rs(engine, 'compact', { options, now }),
+      await ts(() => medha.compact(context, options)),
+    );
+    await same(
+      `list after compact ${JSON.stringify(options)}`,
+      await rs(engine, 'list', { now }),
+      await ts(async () => (await medha.list({}, context)).items),
+    );
+  }
+  await same(
+    'adopt without a key',
+    await rs(engine, 'adopt', { now }),
+    await ts(() => medha.adopt(context)),
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // the tests
 // ---------------------------------------------------------------------------------------------
@@ -335,7 +552,9 @@ describe.skipIf(addon === undefined && !required)(
             show: await ts(() => medha.show(key, context)),
           });
         }
+        await reads(medha, engine, keys, now, mulberry32(seed * 7919 + now));
       }
+      await maintenance(medha, engine, end + 31 * 24 * HOUR);
     });
   },
 );
