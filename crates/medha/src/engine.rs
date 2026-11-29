@@ -279,6 +279,9 @@ pub struct DecisionInput {
     pub key: EntityKey,
     /// An existing branch to edit; `None` mints a new branch id.
     pub case_id: Option<String>,
+    /// With a `case_id`: create the branch under that id instead of requiring it to exist
+    /// (TypeScript `mode: 'create'`).
+    pub create: bool,
     pub parent_id: Option<String>,
     pub detach: bool,
     pub condition: String,
@@ -747,16 +750,22 @@ impl<S: StorePort> MedhaEngine<S> {
         Ok(())
     }
 
-    /// Refuse an episode whose key has a blank id, as the TypeScript store's `validateEpisodeInput`
-    /// does on every append.
-    fn require_episode_key(key: &EntityKey) -> Result<(), MedhaError> {
-        if key.id.trim().is_empty() {
-            return Err(MedhaError::InvalidArgument {
-                name: "episode.key.id",
-                reason: format!("expected a non-empty string, received {}", key.id),
-            });
-        }
-        Ok(())
+    /// The entity's decision branches, folded from the log (TypeScript `foldDecisionTree`), so a
+    /// tree renders even for an id with no signal history yet.
+    pub fn decision_tree_of(
+        &self,
+        key: &EntityKey,
+    ) -> Result<Vec<medha_core::decision::DecisionCase>, MedhaError> {
+        let log = self.store.episodes(None, None)?;
+        let spec = self.store.registries().kind_spec(&key.kind);
+        Ok(medha_store::folding::fold_decision_tree(&log, key, spec))
+    }
+
+    /// Every write goes through here: the episode is validated as the TypeScript store validates
+    /// it (`validateEpisodeInput`), then appended.
+    fn append_checked(&mut self, input: EpisodeInput) -> Result<AppendResult, MedhaError> {
+        crate::validate::validate_episode_input(&input)?;
+        Ok(self.store.append(input)?)
     }
 
     /// Refuse a key whose kind is not registered (TypeScript `requireKind`).
@@ -898,40 +907,27 @@ impl<S: StorePort> MedhaEngine<S> {
             .iter()
             .find(|k| k.name == input.key.kind);
 
-        let (state_summary, decision_tree) = if let Some(ref s) = state_opt {
+        let decision_tree = self.decision_tree_of(&input.key)?;
+        let state_summary = if let Some(ref s) = state_opt {
             let trust = self.hint(&input.key, now)?.trust;
-            let summary =
+            Some(
                 medha_core::policy_latch::PolicyLatchEntityState::new(s.status, s.evidence.clone())
-                    .with_trust(trust);
-            (Some(summary), s.decision_tree.clone())
+                    .with_trust(trust),
+            )
         } else {
             let key_str = input.key.to_string_repr();
-            let all_eps = self.store.episodes(None, None)?;
-            let key_eps: Vec<Episode> = all_eps
-                .into_iter()
-                .filter(|e| e.key.to_string_repr() == key_str)
-                .collect();
-            if !key_eps.is_empty() {
-                let mut temp_state: Option<EntityState> = None;
-                for ep in &key_eps {
-                    temp_state = medha_store::folding::fold_episode_with_registries(
-                        temp_state,
-                        ep,
-                        Some(self.store.registries()),
-                    );
-                }
-                let dt = temp_state
-                    .as_ref()
-                    .map(|s| s.decision_tree.clone())
-                    .unwrap_or_default();
-                let summary = medha_core::policy_latch::PolicyLatchEntityState::new(
+            let any = self
+                .store
+                .episodes(None, None)?
+                .iter()
+                .any(|e| e.key.to_string_repr() == key_str);
+            // As the TypeScript engine: an id with episodes but no state is a fresh probation one.
+            any.then(|| {
+                medha_core::policy_latch::PolicyLatchEntityState::new(
                     LifecycleStatus::Probation,
                     medha_core::types::Evidence::default(),
-                );
-                (Some(summary), dt)
-            } else {
-                (None, Vec::new())
-            }
+                )
+            })
         };
 
         let outcome = medha_core::policy_latch::evaluate_policy_latch(
@@ -1222,10 +1218,10 @@ impl<S: StorePort> MedhaEngine<S> {
             // A typo'd caseId would fold into the entity as usual and leave the named branch
             // untouched. Refuse it and name the branches that exist (as the TypeScript engine does).
             let mut known: Vec<String> = self
-                .store
-                .get(&input.key)?
-                .map(|s| s.decision_tree.iter().map(|c| c.id.clone()).collect())
-                .unwrap_or_default();
+                .decision_tree_of(&input.key)?
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
             if !known.iter().any(|id| id == case_id) {
                 known.sort();
                 let expected = if known.is_empty() {
@@ -1242,7 +1238,6 @@ impl<S: StorePort> MedhaEngine<S> {
                 });
             }
         }
-        Self::require_episode_key(&input.key)?;
 
         // Like the TypeScript write plane, the episode carries the weight-updater's result, so the
         // fold applies it as written. Only the `ema` updater exists here; any other name falls
@@ -1282,12 +1277,11 @@ impl<S: StorePort> MedhaEngine<S> {
             },
         };
 
-        Ok(self.store.append(episode_input)?)
+        self.append_checked(episode_input)
     }
 
     pub fn guard(&mut self, input: GuardInput) -> Result<AppendResult, MedhaError> {
         self.require_kind(&input.key)?;
-        Self::require_episode_key(&input.key)?;
         // A report without a kind counts against the entity's current guard kind, and the episode
         // says so (TypeScript: `report.kind ?? state.guard.kind`).
         let kind = match input.kind {
@@ -1307,7 +1301,7 @@ impl<S: StorePort> MedhaEngine<S> {
             },
         };
 
-        Ok(self.store.append(episode_input)?)
+        self.append_checked(episode_input)
     }
 
     pub fn override_status(
@@ -1335,7 +1329,7 @@ impl<S: StorePort> MedhaEngine<S> {
             },
         };
 
-        Ok(self.store.append(episode_input)?)
+        self.append_checked(episode_input)
     }
 
     pub fn retract(&mut self, seq: u64, reason: &str, at: i64) -> Result<AppendResult, MedhaError> {
@@ -1364,12 +1358,25 @@ impl<S: StorePort> MedhaEngine<S> {
         expect: Option<&EntityKey>,
         author: Option<String>,
     ) -> Result<RetractOutcome, MedhaError> {
+        if reason.trim().is_empty() {
+            return Err(MedhaError::InvalidArgument {
+                name: "reason",
+                reason: format!("expected a non-empty string, received {reason}"),
+            });
+        }
         let all_eps = self.store.episodes(None, None)?;
+        // The TypeScript engine's wording for a seq that names no episode.
         let target_key = all_eps
             .iter()
             .find(|e| e.seq == seq)
             .map(|e| e.key.clone())
-            .ok_or_else(|| MedhaError::NotFound(format!("Episode with sequence {}", seq)))?;
+            .ok_or_else(|| MedhaError::InvalidArgument {
+                name: "targetSeq",
+                reason: format!(
+                    "expected an existing episode sequence (found {} episodes), received {seq}",
+                    all_eps.len()
+                ),
+            })?;
         if let Some(expected) = expect {
             if expected != &target_key {
                 // The TypeScript engine's wording; the part after "\nhint: " is the hint.
@@ -1406,7 +1413,7 @@ impl<S: StorePort> MedhaEngine<S> {
                 reason: reason.to_string(),
             },
         };
-        let appended = self.store.append(episode_input)?;
+        let appended = self.append_checked(episode_input)?;
 
         let after = self.hint(&target_key, at)?.status;
         let lifted = match before {
@@ -1490,12 +1497,16 @@ impl<S: StorePort> MedhaEngine<S> {
             .get_meta(Self::REMOVED_EPISODES_META_KEY)?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        audit.push(serde_json::json!({
-            "removedAt": now,
-            "author": author,
-            "reason": reason,
-            "episode": target,
-        }));
+        // Absent author and reason are left out, as the TypeScript record does.
+        let mut record = serde_json::json!({ "removedAt": now });
+        if let Some(author) = author {
+            record["author"] = serde_json::json!(author);
+        }
+        if let Some(reason) = reason {
+            record["reason"] = serde_json::json!(reason);
+        }
+        record["episode"] = serde_json::to_value(&target)?;
+        audit.push(record);
         if let Ok(serialized) = serde_json::to_string(&audit) {
             let _ = self
                 .store
@@ -1618,7 +1629,7 @@ impl<S: StorePort> MedhaEngine<S> {
                 note: input.note,
             },
         };
-        let appended = self.store.append(episode_input)?;
+        let appended = self.append_checked(episode_input)?;
         Ok(ProposeOutcome {
             appended,
             promoted,
@@ -1651,7 +1662,7 @@ impl<S: StorePort> MedhaEngine<S> {
             },
         };
 
-        Ok(self.store.append(episode_input)?)
+        self.append_checked(episode_input)
     }
 
     pub fn define_entity(
@@ -1661,7 +1672,6 @@ impl<S: StorePort> MedhaEngine<S> {
         at: i64,
     ) -> Result<AppendResult, MedhaError> {
         self.require_kind(key)?;
-        Self::require_episode_key(key)?;
         let episode_input = EpisodeInput {
             key: key.clone(),
             at,
@@ -1670,7 +1680,7 @@ impl<S: StorePort> MedhaEngine<S> {
             payload: EpisodePayload::Define { definition },
         };
 
-        Ok(self.store.append(episode_input)?)
+        self.append_checked(episode_input)
     }
 
     /// Grow or edit a branch of an entity's decision tree, validated as the TypeScript engine does
@@ -1683,11 +1693,7 @@ impl<S: StorePort> MedhaEngine<S> {
         input: DecisionInput,
     ) -> Result<(AppendResult, String), MedhaError> {
         self.require_kind(&input.key)?;
-        let tree = self
-            .store
-            .get(&input.key)?
-            .map(|s| s.decision_tree)
-            .unwrap_or_default();
+        let tree = self.decision_tree_of(&input.key)?;
         let invalid =
             |name: &'static str, expected: String, received: &str| MedhaError::InvalidArgument {
                 name,
@@ -1707,7 +1713,7 @@ impl<S: StorePort> MedhaEngine<S> {
         };
         let case_id = match &input.case_id {
             Some(id) => {
-                if !known.contains(id) {
+                if !input.create && !known.contains(id) {
                     return Err(invalid(
                         "decision.caseId",
                         existing(&known).unwrap_or_else(|| {
@@ -1721,10 +1727,13 @@ impl<S: StorePort> MedhaEngine<S> {
             None => new_decision_case_id(&input.key, input.at),
         };
         if input.detach && input.parent_id.is_some() {
+            // The TypeScript wording, which echoes both conflicting fields.
+            let received =
+                serde_json::json!({ "detach": true, "parentId": input.parent_id }).to_string();
             return Err(invalid(
                 "decision.detach",
-                "not combined with a parentId (detach means 'move to the top level')".to_string(),
-                input.parent_id.as_deref().unwrap_or(""),
+                "not combined with a parentId (detach means \"move to the top level\")".to_string(),
+                &received,
             ));
         }
         let parent = if input.detach {
@@ -1802,7 +1811,7 @@ impl<S: StorePort> MedhaEngine<S> {
                 input.key.kind
             )));
         }
-        let appended = self.store.append(EpisodeInput {
+        let appended = self.append_checked(EpisodeInput {
             key: input.key.clone(),
             at: input.at,
             author: input.author,
@@ -1842,7 +1851,7 @@ impl<S: StorePort> MedhaEngine<S> {
             },
         };
 
-        Ok(self.store.append(episode_input)?)
+        self.append_checked(episode_input)
     }
 
     // --- MAINTENANCE PLANE ---
@@ -1865,7 +1874,7 @@ impl<S: StorePort> MedhaEngine<S> {
                         reason: "Pruning retired entity".to_string(),
                     },
                 };
-                self.store.append(ep)?;
+                self.append_checked(ep)?;
                 changes.push(SweepChange {
                     key: ent.key.to_string_repr(),
                     previous_status: prev,

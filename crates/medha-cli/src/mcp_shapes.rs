@@ -299,6 +299,7 @@ pub fn ts_tool<S: StorePort>(
                 .decision_with(medha::DecisionInput {
                     key: key.clone(),
                     case_id: str_arg(args, "caseId"),
+                    create: false,
                     parent_id: str_arg(args, "parentId"),
                     detach: args.get("detach").and_then(|v| v.as_bool()) == Some(true),
                     condition: condition.clone(),

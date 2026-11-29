@@ -585,6 +585,7 @@ pub fn decision<S: StorePort>(
     let (_, case_id) = engine.decision_with(medha::DecisionInput {
         key: key.clone(),
         case_id: args.case_id.clone(),
+        create: false,
         parent_id: args.parent.clone(),
         detach: args.detach,
         condition: args.condition.clone(),

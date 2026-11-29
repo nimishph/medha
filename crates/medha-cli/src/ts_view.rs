@@ -248,27 +248,45 @@ fn episodes_of<S: StorePort>(
         .collect())
 }
 
-/// Seqs of signals or guards logged before the key existed, without `ensure`: logged, no effect.
-fn no_effect(episodes: &[Episode]) -> Vec<u64> {
-    let mut exists = false;
+/// Seqs of signals or guards that changed nothing because the key did not exist yet (logged
+/// without `ensure`): the TypeScript `noEffectSeqs`, which replays the key's episodes through the
+/// fold with retracted ones masked.
+fn no_effect<S: StorePort>(
+    engine: &MedhaEngine<S>,
+    episodes: &[Episode],
+) -> Result<Vec<u64>, MedhaError> {
+    let retracted: std::collections::HashSet<u64> = engine
+        .store()
+        .episodes(None, None)?
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EpisodePayload::Retract { target_seq, .. } => Some(*target_seq),
+            _ => None,
+        })
+        .collect();
+    let registries = engine.store().registries();
+    let mut ordered: Vec<&Episode> = episodes.iter().collect();
+    ordered.sort_by_key(|e| e.seq);
+    let mut state = None;
     let mut out = Vec::new();
-    for e in episodes {
-        let v = serde_json::to_value(e).unwrap_or(Value::Null);
-        let ty = v["type"].as_str().unwrap_or("");
-        let ensure = v["ensure"].as_bool() == Some(true);
-        match ty {
-            "proposal" | "baseline" | "definition" => exists = true,
-            "signal" | "guard" => {
-                if exists || ensure {
-                    exists = true;
-                } else {
-                    out.push(e.seq);
-                }
-            }
-            _ => {}
+    for e in ordered {
+        if retracted.contains(&e.seq) {
+            continue;
         }
+        let next =
+            medha::store::folding::fold_episode_with_registries(state.clone(), e, Some(registries));
+        if state.is_none()
+            && next.is_none()
+            && matches!(
+                e.payload,
+                EpisodePayload::Signal { .. } | EpisodePayload::Guard { .. }
+            )
+        {
+            out.push(e.seq);
+        }
+        state = next;
     }
-    out
+    Ok(out)
 }
 
 /// The TypeScript `EntityDetail` plus the CLI `ShowReport` wrapper.
@@ -307,7 +325,7 @@ pub fn show_report<S: StorePort>(
         "gates": gates,
         "known": known,
         "recentEpisodes": recent_eps,
-        "noEffect": no_effect(&episodes),
+        "noEffect": no_effect(engine, &episodes)?,
     });
     if known {
         if let Some(latch) = engine.latch_of(key)? {
@@ -344,9 +362,7 @@ pub fn decision_tree<S: StorePort>(
     key: &EntityKey,
     now: i64,
 ) -> Result<Vec<Value>, MedhaError> {
-    let Some(state) = engine.get(key)? else {
-        return Ok(Vec::new());
-    };
+    let tree = engine.decision_tree_of(key)?;
     let spec = engine.store().registries().kind_spec(&key.kind).cloned();
     let thresholds = spec
         .as_ref()
@@ -354,7 +370,7 @@ pub fn decision_tree<S: StorePort>(
         .unwrap_or_default();
     let recency = spec.as_ref().map(|s| s.recency.clone()).unwrap_or_default();
     let mut out = Vec::new();
-    for kase in &state.decision_tree {
+    for kase in &tree {
         let scored = medha::core::decision::score_decision_case(kase, now, &thresholds, &recency)?;
         let mut v = json!({
             "id": kase.id,

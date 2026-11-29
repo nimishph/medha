@@ -143,16 +143,17 @@ fn registry_entry_in(reason: &str) -> Option<Failure> {
     None
 }
 
-fn invalid_reason(name: &str, reason: &str) -> Failure {
+fn invalid_reason(name: &str, reason: &str, cli: bool) -> Failure {
     if let Some(f) = registry_entry_in(reason) {
         return f;
     }
     // Engine reasons may carry a hint after a "\nhint: " separator.
     if let Some((head, hint)) = reason.split_once("\nhint: ") {
-        return invalid_reason(name, head).with_hint(hint);
+        return invalid_reason(name, head, cli).with_hint(hint);
     }
     // Engine reasons are free text ("expected ..., received ..." or a sentence); keep them whole.
-    let arg = if name.starts_with('-') || name.contains('.') {
+    // The CLI names its flags (`--seq`); the SDK keeps the engine's argument name (`targetSeq`).
+    let arg = if !cli || name.starts_with('-') || name.contains('.') {
         name.to_string()
     } else {
         format!("--{}", name.replace('_', "-"))
@@ -166,9 +167,9 @@ fn invalid_reason(name: &str, reason: &str) -> Failure {
     .with_context(json!({ "name": arg, "reason": reason }))
 }
 
-fn from_core(err: &CoreError) -> Failure {
+fn from_core(err: &CoreError, cli: bool) -> Failure {
     match err {
-        CoreError::InvalidArgument { name, reason } => invalid_reason(name, reason),
+        CoreError::InvalidArgument { name, reason } => invalid_reason(name, reason, cli),
         CoreError::UnknownSignal(s) => unknown_entry("signal", s),
         CoreError::UnknownKind(k) => unknown_entry("kind", k),
         other => Failure::new(
@@ -180,10 +181,10 @@ fn from_core(err: &CoreError) -> Failure {
     }
 }
 
-fn from_store(err: &StoreError) -> Failure {
+fn from_store(err: &StoreError, cli: bool) -> Failure {
     match err {
-        StoreError::InvalidArgument { name, reason } => invalid_reason(name, reason),
-        StoreError::Core(c) => from_core(c),
+        StoreError::InvalidArgument { name, reason } => invalid_reason(name, reason, cli),
+        StoreError::Core(c) => from_core(c, cli),
         // The store's own error (TypeScript `CorruptStoreError`); `init` raises CLI_STORE_CORRUPT
         // itself when bootstrap finds a corrupt store.
         StoreError::CorruptStore {
@@ -233,14 +234,24 @@ fn from_store(err: &StoreError) -> Failure {
 
 /// Classify any error `run` returned.
 pub fn classify(err: &(dyn std::error::Error + 'static)) -> Failure {
+    classify_with(err, true)
+}
+
+/// Classify an engine error for the SDK: as `classify`, but invalid arguments keep the engine's
+/// own argument names (`targetSeq`), as the TypeScript engine reports them, not CLI flags.
+pub fn classify_engine(err: &(dyn std::error::Error + 'static)) -> Failure {
+    classify_with(err, false)
+}
+
+fn classify_with(err: &(dyn std::error::Error + 'static), cli: bool) -> Failure {
     if let Some(f) = err.downcast_ref::<Failure>() {
         return f.clone();
     }
     if let Some(m) = err.downcast_ref::<MedhaError>() {
         return match m {
-            MedhaError::InvalidArgument { name, reason } => invalid_reason(name, reason),
-            MedhaError::Core(c) => from_core(c),
-            MedhaError::Store(s) => from_store(s),
+            MedhaError::InvalidArgument { name, reason } => invalid_reason(name, reason, cli),
+            MedhaError::Core(c) => from_core(c, cli),
+            MedhaError::Store(s) => from_store(s, cli),
             MedhaError::PermissionDenied(msg) => {
                 // Like invalid-argument reasons, the message may carry a hint after "\nhint: ".
                 let (message, hint) = match msg.split_once("\nhint: ") {
@@ -270,10 +281,10 @@ pub fn classify(err: &(dyn std::error::Error + 'static)) -> Failure {
         };
     }
     if let Some(c) = err.downcast_ref::<CoreError>() {
-        return from_core(c);
+        return from_core(c, cli);
     }
     if let Some(s) = err.downcast_ref::<StoreError>() {
-        return from_store(s);
+        return from_store(s, cli);
     }
     Failure::new(
         "UnexpectedFailureError",

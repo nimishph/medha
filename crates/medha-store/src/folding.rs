@@ -160,7 +160,6 @@ pub fn fold_episode_with_registries(
             ensure,
             note,
             weight,
-            case_id,
             ..
         } => {
             // An unknown entity is created only when the writer asked for it (spec §5.2).
@@ -238,40 +237,6 @@ pub fn fold_episode_with_registries(
                         known.sort();
                     }
                     state.observed_roles = Some(known);
-                }
-            }
-
-            if let Some(cid) = case_id {
-                if let Some(branch) = state.decision_tree.iter_mut().find(|c| &c.id == cid) {
-                    if kind_spec.and_then(|ks| ks.evidence_weighting.as_deref())
-                        == Some("signal-value")
-                    {
-                        let tw = if spec.counts_as_trial {
-                            spec.value.abs()
-                        } else {
-                            0.0
-                        };
-                        let sw = if spec.counts_as_success {
-                            spec.value.max(0.0)
-                        } else {
-                            0.0
-                        };
-                        branch.evidence.k =
-                            round6(branch.evidence.k + sw).unwrap_or(branch.evidence.k + sw);
-                        branch.evidence.n =
-                            round6(branch.evidence.n + tw).unwrap_or(branch.evidence.n + tw);
-                    } else {
-                        if spec.counts_as_success {
-                            branch.evidence.k += 1.0;
-                        }
-                        if spec.counts_as_trial {
-                            branch.evidence.n += 1.0;
-                        }
-                    }
-                    if let Ok(new_mu) = ema_step(Some(branch.ema.mu), spec.value, DEFAULT_EMA_ALPHA)
-                    {
-                        branch.ema.mu = new_mu;
-                    }
                 }
             }
 
@@ -400,42 +365,111 @@ pub fn fold_episode_with_registries(
             state.status = status_for_with_spec(&state, at, kind_spec);
             Some(state)
         }
-        EpisodePayload::Decision {
-            case_id,
-            parent_id,
-            detach,
-            condition,
-            decision,
-        } => {
-            let mut state = current.unwrap_or_else(|| fresh_state(episode.key.clone()));
-            if let Some(branch) = state.decision_tree.iter_mut().find(|c| &c.id == case_id) {
-                branch.condition = condition.clone();
-                branch.decision = decision.clone();
-                if *detach == Some(true) {
-                    branch.parent_id = None;
-                } else if parent_id.is_some() {
-                    branch.parent_id = parent_id.clone();
-                }
-            } else {
-                state.decision_tree.push(DecisionCase {
-                    id: case_id.clone(),
-                    parent_id: parent_id.clone(),
-                    condition: condition.clone(),
-                    decision: decision.clone(),
-                    evidence: Evidence::default(),
-                    ema: EmaState {
-                        mu: DEFAULT_THETA0,
-                        theta0: DEFAULT_THETA0,
-                        updated_at: at,
-                        sample_count: 0,
-                    },
-                });
-            }
-            Some(state)
-        }
+        // Non-evidential, as in the TypeScript fold: a decision never creates or changes an entity.
+        // Its branches are folded from the log by `fold_decision_tree`.
+        EpisodePayload::Decision { .. } => current,
         // Retractions are applied by `fold_log`; definitions are never evidential.
         EpisodePayload::Retract { .. } | EpisodePayload::Define { .. } => current,
     }
+}
+
+/// An entity's decision branches, folded from the log: the TypeScript `foldDecisionTree`.
+///
+/// Branches keep the order they were first written in. A decision edit that names no parent keeps
+/// the branch where it is; only `detach` moves it to the top level. A signal tagged with a case id
+/// scores that branch (a tag naming no branch is ignored). Like the TypeScript fold, it reads the
+/// log as written: retractions do not mask it.
+pub fn fold_decision_tree(
+    episodes: &[Episode],
+    key: &EntityKey,
+    kind_spec: Option<&KindSpec>,
+) -> Vec<DecisionCase> {
+    let mut ordered: Vec<&Episode> = episodes.iter().filter(|e| &e.key == key).collect();
+    ordered.sort_by_key(|e| e.seq);
+    let mut cases: Vec<DecisionCase> = Vec::new();
+    for episode in ordered {
+        match &episode.payload {
+            EpisodePayload::Decision {
+                case_id,
+                parent_id,
+                detach,
+                condition,
+                decision,
+            } => {
+                let at = cases.iter().position(|c| &c.id == case_id);
+                let parent = if *detach == Some(true) {
+                    None
+                } else {
+                    parent_id
+                        .clone()
+                        .or_else(|| at.and_then(|i| cases[i].parent_id.clone()))
+                };
+                match at {
+                    Some(i) => {
+                        let branch = &mut cases[i];
+                        branch.parent_id = parent;
+                        branch.condition = condition.clone();
+                        branch.decision = decision.clone();
+                    }
+                    None => cases.push(DecisionCase {
+                        id: case_id.clone(),
+                        parent_id: parent,
+                        condition: condition.clone(),
+                        decision: decision.clone(),
+                        evidence: Evidence::default(),
+                        ema: EmaState {
+                            mu: DEFAULT_THETA0,
+                            theta0: DEFAULT_THETA0,
+                            updated_at: episode.at,
+                            sample_count: 0,
+                        },
+                    }),
+                }
+            }
+            EpisodePayload::Signal {
+                spec,
+                case_id: Some(cid),
+                ..
+            } => {
+                let Some(branch) = cases.iter_mut().find(|c| &c.id == cid) else {
+                    continue;
+                };
+                if kind_spec.and_then(|ks| ks.evidence_weighting.as_deref()) == Some("signal-value")
+                {
+                    let tw = if spec.counts_as_trial {
+                        spec.value.abs()
+                    } else {
+                        0.0
+                    };
+                    let sw = if spec.counts_as_success {
+                        spec.value.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    branch.evidence.k =
+                        round6(branch.evidence.k + sw).unwrap_or(branch.evidence.k + sw);
+                    branch.evidence.n =
+                        round6(branch.evidence.n + tw).unwrap_or(branch.evidence.n + tw);
+                } else {
+                    if spec.counts_as_success {
+                        branch.evidence.k += 1.0;
+                    }
+                    if spec.counts_as_trial {
+                        branch.evidence.n += 1.0;
+                    }
+                }
+                if spec.name == "REJECT_CONTEXT" {
+                    branch.evidence.context_rejects += 1;
+                }
+                if let Ok(mu) = ema_step(Some(branch.ema.mu), spec.value, DEFAULT_EMA_ALPHA) {
+                    branch.ema.mu = mu;
+                }
+                branch.ema.updated_at = episode.at;
+            }
+            _ => {}
+        }
+    }
+    cases
 }
 
 /// Rebuild every entity state from a log, in seq order, with retracted episodes masked.

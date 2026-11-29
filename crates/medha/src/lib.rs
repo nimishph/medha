@@ -3,6 +3,7 @@ pub mod config;
 pub mod engine;
 pub mod errors;
 pub mod maintenance;
+pub mod validate;
 
 pub use client::{AgentSession, ClientStatusReport, MedhaClient, MedhaClientBuilder};
 pub use config::{
