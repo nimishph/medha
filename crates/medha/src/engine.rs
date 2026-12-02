@@ -628,6 +628,35 @@ impl MedhaEngine<MemoryStore> {
     }
 }
 
+/// The TypeScript `sameState`: the fields a fold derives, compared exactly. A compaction whose
+/// baselines would not fold back to these is refused rather than written.
+fn fold_equivalent(a: &EntityState, b: &EntityState) -> bool {
+    let anchors = |s: &EntityState| -> Vec<(String, String)> {
+        s.anchors
+            .iter()
+            .map(|x| (x.kind.clone(), x.value.clone()))
+            .collect()
+    };
+    a.key == b.key
+        && a.evidence.k == b.evidence.k
+        && a.evidence.n == b.evidence.n
+        && a.evidence.context_rejects == b.evidence.context_rejects
+        && a.ema.mu == b.ema.mu
+        && a.ema.theta0 == b.ema.theta0
+        && a.ema.updated_at == b.ema.updated_at
+        && a.guard.kind == b.guard.kind
+        && a.guard.last_ok == b.guard.last_ok
+        && a.guard.last_ok_at == b.guard.last_ok_at
+        && anchors(a) == anchors(b)
+        && a.status == b.status
+        && a.status_override == b.status_override
+        && a.retired_at == b.retired_at
+        && a.restored_at == b.restored_at
+        && a.updater == b.updater
+        && a.created_at == b.created_at
+        && a.last_signal_at == b.last_signal_at
+}
+
 impl<S: StorePort> MedhaEngine<S> {
     pub fn with_file_sync(
         mut store: S,
@@ -1671,11 +1700,23 @@ impl<S: StorePort> MedhaEngine<S> {
         definition: EntityDefinition,
         at: i64,
     ) -> Result<AppendResult, MedhaError> {
+        self.define_entity_by(key, definition, at, None)
+    }
+
+    /// [`Self::define_entity`] with the episode's author (the TypeScript `define`'s
+    /// `options.author`).
+    pub fn define_entity_by(
+        &mut self,
+        key: &EntityKey,
+        definition: EntityDefinition,
+        at: i64,
+        author: Option<String>,
+    ) -> Result<AppendResult, MedhaError> {
         self.require_kind(key)?;
         let episode_input = EpisodeInput {
             key: key.clone(),
             at,
-            author: None,
+            author,
             sig: None,
             payload: EpisodePayload::Define { definition },
         };
@@ -1894,7 +1935,14 @@ impl<S: StorePort> MedhaEngine<S> {
     /// Fold the *entire* log into one baseline per entity (the `keys adopt` path). For routine
     /// maintenance use [`Self::compact_older_than`], which keeps recent history retractable.
     pub fn compact(&mut self, _now: i64) -> Result<CompactionReport, MedhaError> {
-        self.compact_before(i64::MAX)
+        self.compact_before(i64::MAX, true)
+    }
+
+    /// Fold the whole log into baselines for `keys adopt` (the TypeScript `adopt`). Not checked for
+    /// fold-equivalence: adoption is meant to change what counts, since episodes a `require`-mode
+    /// home did not admit become part of the (then signed) baselines.
+    pub fn fold_for_adoption(&mut self) -> Result<CompactionReport, MedhaError> {
+        self.compact_before(i64::MAX, false)
     }
 
     /// Fold only episodes older than `older_than_days` (default [`DEFAULT_FOLD_DAYS`]) into
@@ -1906,10 +1954,14 @@ impl<S: StorePort> MedhaEngine<S> {
     ) -> Result<CompactionReport, MedhaError> {
         let days = older_than_days.unwrap_or(DEFAULT_FOLD_DAYS);
         let cutoff_at = now.saturating_sub((days * DAY_MS) as i64);
-        self.compact_before(cutoff_at)
+        self.compact_before(cutoff_at, true)
     }
 
-    fn compact_before(&mut self, cutoff_at: i64) -> Result<CompactionReport, MedhaError> {
+    fn compact_before(
+        &mut self,
+        cutoff_at: i64,
+        verify: bool,
+    ) -> Result<CompactionReport, MedhaError> {
         let mut eps = self.store.episodes(None, None)?;
         eps.sort_by_key(|e| e.seq);
         let before_count = eps.len();
@@ -2000,22 +2052,17 @@ impl<S: StorePort> MedhaEngine<S> {
         }
 
         // Bake-and-verify: verify fold-equivalence in memory before replacing the log
+        // (the TypeScript `statesEquivalent`: every entity, every field the fold derives).
         let verified_states =
             medha_store::folding::fold_log_with_registries(&new_eps, Some(self.store.registries()));
-        for s in &states {
-            let key_str = s.key.to_string_repr();
-            if let Some(folded) = verified_states.get(&key_str) {
-                if (folded.evidence.k - s.evidence.k).abs() > 1e-6
-                    || (folded.evidence.n - s.evidence.n).abs() > 1e-6
-                {
-                    return Err(MedhaError::Store(medha_store::StoreError::CorruptStore {
-                        store_path: "compact".into(),
-                        at_seq: 0,
-                        reason: "bake-and-verify failed: fold-equivalence violation on compaction"
-                            .into(),
-                    }));
-                }
-            }
+        let equivalent = verified_states.len() == states.len()
+            && states.iter().all(|s| {
+                verified_states
+                    .get(&s.key.to_string_repr())
+                    .is_some_and(|folded| fold_equivalent(s, folded))
+            });
+        if verify && !equivalent {
+            return Err(MedhaError::InvariantViolation("compact".into()));
         }
 
         let after_count = new_eps.len();

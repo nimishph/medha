@@ -28,4 +28,9 @@ pub enum MedhaError {
 
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
+
+    /// The TypeScript `InvariantViolationError`: the engine refused to leave an inconsistent
+    /// result behind. The message names the operation (`compact`).
+    #[error("{0}")]
+    InvariantViolation(String),
 }

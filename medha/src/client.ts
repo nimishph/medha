@@ -50,6 +50,15 @@ import {
 } from './engine.ts';
 import { medhaHomeReadme } from './home-readme.ts';
 import type { PreflightReport } from './maintenance.ts';
+import {
+  chooseEngine,
+  type EngineKind,
+  type EnginePort,
+  EngineUnavailableError,
+  extensionOptions,
+  RustEngine,
+  typescriptPort,
+} from './rust-engine.ts';
 import type { UpdaterRegistry } from './updaters.ts';
 
 /**
@@ -336,24 +345,58 @@ function resolvePath(homeDir: string, targetPath: string): string {
   return resolve(homeDir, targetPath);
 }
 
+function typescriptOnly(member: string): EngineUnavailableError {
+  return new EngineUnavailableError(
+    `client.${member} is the TypeScript engine's; this client runs on the native engine`,
+    {
+      context: { member },
+      hint: "use the client's own methods, or set MEDHA_ENGINE=typescript",
+    },
+  );
+}
+
 /**
  * MedhaClient: The primary developer-facing TypeScript SDK client for Medha.
  */
 export class MedhaClient {
-  readonly engine: Medha;
   readonly defaultActor: string | undefined;
+  /** The engine this client runs on: the native engine (`rust`) or `typescript` (ADR-0002). */
+  readonly engineKind: EngineKind;
+  private readonly port: EnginePort;
+  private readonly typescript: Medha | undefined;
   private readonly clock: () => number;
 
   constructor(
-    engine: Medha,
+    engine: Medha | RustEngine,
     options: {
       readonly actor?: string | undefined;
       readonly clock?: (() => number) | undefined;
     } = {},
   ) {
-    this.engine = engine;
+    if (engine instanceof RustEngine) {
+      this.port = engine;
+      this.typescript = undefined;
+    } else {
+      this.port = typescriptPort(engine);
+      this.typescript = engine;
+    }
+    this.engineKind = this.port.kind;
     this.defaultActor = options.actor;
     this.clock = options.clock ?? (() => Date.now());
+  }
+
+  /**
+   * The TypeScript engine underneath. Not available when the client runs on the native engine
+   * (`engineKind === 'rust'`): use the client's own methods, or set `MEDHA_ENGINE=typescript`.
+   */
+  get engine(): Medha {
+    if (this.typescript === undefined) throw typescriptOnly('engine');
+    return this.typescript;
+  }
+
+  /** Close the engine and its store. */
+  async close(): Promise<void> {
+    await this.port.close();
   }
 
   /**
@@ -361,14 +404,19 @@ export class MedhaClient {
    * Ideal for unit tests, transient agent memories, and evaluation scripts.
    */
   static async memory(options: ClientMemoryOptions = {}): Promise<MedhaClient> {
-    const store = new MemoryStore({
-      registries: {
-        kinds: options.kinds ?? ['rule', 'recipe', 'tool'],
-        signalSpecs: options.signalSpecs ?? CANONICAL_SIGNALS,
-        anchorKinds: ['git', 'week'],
-        ...(options.kindSpecs !== undefined ? { kindSpecs: options.kindSpecs } : {}),
-      },
-    });
+    const registries = {
+      kinds: options.kinds ?? ['rule', 'recipe', 'tool'],
+      signalSpecs: options.signalSpecs ?? CANONICAL_SIGNALS,
+      anchorKinds: ['git', 'week'],
+      ...(options.kindSpecs !== undefined ? { kindSpecs: options.kindSpecs } : {}),
+    };
+    if (chooseEngine(extensionOptions(options)) === 'rust') {
+      return new MedhaClient(await RustEngine.memory(registries), {
+        ...(options.actor !== undefined ? { actor: options.actor } : {}),
+        ...(options.clock !== undefined ? { clock: options.clock } : {}),
+      });
+    }
+    const store = new MemoryStore({ registries });
     await store.open();
     const engine = new Medha({
       store,
@@ -546,6 +594,14 @@ export class MedhaClient {
       );
     }
 
+    if (chooseEngine(extensionOptions(options)) === 'rust') {
+      // The native engine opens the home as the `medha` CLI does: same store, signing and scope.
+      return new MedhaClient(await RustEngine.open(resolve(startDir), homeDir), {
+        ...(options.actor !== undefined ? { actor: options.actor } : {}),
+        ...(options.clock !== undefined ? { clock: options.clock } : {}),
+      });
+    }
+
     const rawConfig = JSON.parse(readFileSync(configPath, 'utf8'));
     const backend = rawConfig.backend ?? 'sqlite';
     let store: StorePort;
@@ -615,7 +671,8 @@ export class MedhaClient {
 
   /** Underlying storage port. */
   get store(): StorePort {
-    return this.engine.store;
+    if (this.typescript === undefined) throw typescriptOnly('store');
+    return this.typescript.store;
   }
 
   /** Parse any string or EntityKey into an EntityKey. */
@@ -648,14 +705,9 @@ export class MedhaClient {
       ...(options.tags !== undefined ? { tags: options.tags } : {}),
     };
     const author = options.author ?? this.defaultActor;
-    await this.engine.define(
-      key,
-      definition,
-      this.context(),
-      author !== undefined ? { author } : {},
-    );
+    await this.port.define(key, definition, this.context(), author !== undefined ? { author } : {});
     if (options.ensure !== false) {
-      await this.engine.record(key, 'APPLY', this.context(), {
+      await this.port.record(key, 'APPLY', this.context(), {
         ensure: true,
         ...(author !== undefined ? { author } : {}),
         note: 'Initial definition',
@@ -673,7 +725,7 @@ export class MedhaClient {
     options: { readonly author?: string | undefined } = {},
   ): Promise<void> {
     const author = options.author ?? this.defaultActor;
-    await this.engine.define(
+    await this.port.define(
       this.parseKey(key),
       definition,
       this.context(),
@@ -685,28 +737,28 @@ export class MedhaClient {
    * Get an entity state by key.
    */
   async get(key: EntityKey | string): Promise<EntityState | undefined> {
-    return this.engine.store.get(this.parseKey(key));
+    return this.port.get(this.parseKey(key));
   }
 
   /**
    * Inspect an entity's trust score, status, thresholds, and evidence breakdown.
    */
   async show(key: EntityKey | string): Promise<EntityDetail> {
-    return this.engine.show(this.parseKey(key), this.context());
+    return this.port.show(this.parseKey(key), this.context());
   }
 
   /**
    * List entity states in the store.
    */
   async list(): Promise<readonly EntityState[]> {
-    return this.engine.store.list();
+    return this.port.states();
   }
 
   /**
    * List evidential hints matching an optional filter.
    */
   async listHints(filter: ListFilter = {}): Promise<readonly EvidentialHint[]> {
-    const page = await this.engine.list(filter, this.context());
+    const page = await this.port.list(filter, this.context());
     return page.items;
   }
 
@@ -721,7 +773,7 @@ export class MedhaClient {
     const parsedKey = this.parseKey(key);
     const resolvedSignal = normalizeSignalName(signal);
     const author = options.author ?? options.actor ?? this.defaultActor;
-    const res = await this.engine.record(parsedKey, resolvedSignal, this.context(), {
+    const res = await this.port.record(parsedKey, resolvedSignal, this.context(), {
       ensure: options.ensure ?? true,
       ...(author !== undefined ? { author } : {}),
       ...(options.runRef !== undefined ? { runRef: options.runRef } : {}),
@@ -771,7 +823,7 @@ export class MedhaClient {
   }): Promise<EvidentialHint> {
     const parsedKey = this.parseKey(input.key);
     if (input.guard === undefined || input.guard.trim() === '') {
-      const current = (await this.engine.hints([parsedKey], this.context())).get(
+      const current = (await this.port.hints([parsedKey], this.context())).get(
         entityKeyString(parsedKey),
       );
       // G is 0.5 exactly when the guard kind is `none` (guardFactor, model §4.1).
@@ -789,7 +841,7 @@ export class MedhaClient {
       }
     }
     const author = input.author ?? this.defaultActor;
-    return this.engine.reportGuard(
+    return this.port.reportGuard(
       parsedKey,
       {
         ok: input.ok,
@@ -850,7 +902,7 @@ export class MedhaClient {
    * Retrieve a deterministic evidential pack of entities fitting within a token budget.
    */
   async pack(options: ClientPackOptions = {}): Promise<PackOutcome> {
-    return this.engine.pack(
+    return this.port.pack(
       {
         budget: options.budget ?? 2000,
         ...(options.kind !== undefined ? { kind: options.kind } : {}),
@@ -914,7 +966,7 @@ export class MedhaClient {
       ...(filter.languages !== undefined ? { languages: filter.languages } : {}),
       ...(query !== undefined ? { query } : {}),
     };
-    return this.engine.hintsForContext(
+    return this.port.hintsForContext(
       contextFilter,
       {
         ...(options.budget !== undefined ? { budget: options.budget } : {}),
@@ -936,7 +988,7 @@ export class MedhaClient {
       readonly limit?: number | undefined;
     } = {},
   ): Promise<readonly Pitfall[]> {
-    return this.engine.detectPitfalls(
+    return this.port.detectPitfalls(
       {
         ...(options.kind !== undefined ? { kind: options.kind } : {}),
         ...(options.namespace !== undefined ? { namespace: options.namespace } : {}),
@@ -954,7 +1006,7 @@ export class MedhaClient {
     trajectory: TrajectoryEvidence,
     options: { readonly autoFile?: boolean | undefined } = {},
   ): Promise<{ readonly proposals: readonly Proposal[]; readonly filedCount: number }> {
-    return this.engine.distillTrajectory(
+    return this.port.distillTrajectory(
       trajectory,
       {
         ...(options.autoFile !== undefined ? { autoFile: options.autoFile } : {}),
@@ -982,7 +1034,7 @@ export class MedhaClient {
     const key = typeof input.key === 'string' ? this.parseKey(input.key) : input.key;
     const ctx =
       options.now !== undefined ? { ...this.context(), now: options.now } : this.context();
-    return this.engine.policyLatch({ ...input, key }, ctx);
+    return this.port.policyLatch({ ...input, key }, ctx);
   }
 
   /**
@@ -990,8 +1042,8 @@ export class MedhaClient {
    */
   async status(): Promise<ClientStatusReport> {
     const ctx = this.context();
-    const preflight = await this.engine.preflight(ctx);
-    const states = await this.engine.store.list();
+    const preflight = await this.port.preflight(ctx);
+    const states = await this.port.states();
     let activeCount = 0;
     let probationCount = 0;
     let trustedCount = 0;
@@ -1000,7 +1052,7 @@ export class MedhaClient {
     let driftCount = 0;
 
     for (const state of states) {
-      const rep = await this.engine.show(state.key, ctx);
+      const rep = await this.port.show(state.key, ctx);
       switch (rep.hint.status) {
         case 'active':
           activeCount++;

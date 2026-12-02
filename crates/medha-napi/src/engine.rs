@@ -307,6 +307,16 @@ fn engine_op(engine: &mut Engine, op: &str, args: &Value) -> Res<Value> {
             }
             Ok(Value::Array(out))
         }
+        // EntityState, or null when the entity is unknown (the TypeScript `store.get`).
+        "get" => {
+            let key: EntityKey = arg(args, "key")?;
+            match engine.get(&key)? {
+                Some(state) => Ok(serde_json::to_value(state)?),
+                None => Ok(Value::Null),
+            }
+        }
+        // EntityState[], in the TypeScript `store.list` order.
+        "states" => Ok(serde_json::to_value(engine.list()?)?),
         // Every hint the filter keeps, ordered by trust desc then key; the SDK paginates.
         "list" => {
             #[derive(Deserialize, Default)]
@@ -427,7 +437,8 @@ fn engine_op(engine: &mut Engine, op: &str, args: &Value) -> Res<Value> {
             let key: EntityKey = arg(args, "key")?;
             let definition: EntityDefinition = arg(args, "definition")?;
             let now = now_of(args)?;
-            let res = engine.define_entity(&key, definition.clone(), now)?;
+            let res =
+                engine.define_entity_by(&key, definition.clone(), now, opt(args, "author")?)?;
             Ok(json!({ "episode": res.episode, "definition": definition }))
         }
         // ProposeOutcome: the hint's own fields, plus hint, state, episode, promoted,

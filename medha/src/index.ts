@@ -18,5 +18,6 @@ export * from './client.ts';
 export * from './engine.ts';
 export * from './home-readme.ts';
 export * from './maintenance.ts';
+export * from './rust-engine.ts';
 export * from './snapshot-migrations.ts';
 export * from './updaters.ts';

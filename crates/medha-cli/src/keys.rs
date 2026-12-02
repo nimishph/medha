@@ -559,11 +559,11 @@ fn run_adopt(
 /// puts the original log back, so adoption either completes or leaves the store as it was.
 pub fn adopt(
     engine: &mut MedhaEngine<crate::home_store::HomeStore>,
-    now: i64,
+    _now: i64,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     engine.store().require_signer()?;
     let before = engine.store().episodes(None, None)?;
-    engine.compact(now)?;
+    engine.fold_for_adoption()?;
     // Signing happens after the compaction is written, so a baseline that will not verify puts
     // the original log back: adoption either completes or leaves the store as it was.
     let baselines = match engine.store_mut().sign_baselines() {

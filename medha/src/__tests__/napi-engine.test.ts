@@ -153,11 +153,12 @@ function step(rng: SeededRng, i: number, now: number, seqs: number): Step {
         },
       }),
     };
+    const options = maybe(rng, 0.4, { author: pick(rng, ['human:ann', 'agent:x']) });
     return {
       label: 'define',
       op: 'define',
-      args: { key, definition, now },
-      run: (m) => m.define(key, definition, context),
+      args: { key, definition, now, ...options },
+      run: (m) => m.define(key, definition, context, options),
     };
   }
   if (roll < 0.73) {
@@ -528,6 +529,13 @@ describe.skipIf(addon === undefined && !required)(
       const keys = steps.flatMap(({ args }) =>
         args.key === undefined ? [] : [args.key as EntityKey],
       );
+      expect(await rs(engine, 'states', {})).toEqual(await ts(() => medha.store.list()));
+      for (const key of keys) {
+        expect({ key, state: await rs(engine, 'get', { key }) }).toEqual({
+          key,
+          state: await ts(async () => (await medha.store.get(key)) ?? null),
+        });
+      }
       expect(await rs(engine, 'removedEpisodes', {})).toEqual(
         await ts(() => medha.removedEpisodes()),
       );

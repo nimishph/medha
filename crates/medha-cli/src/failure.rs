@@ -269,6 +269,12 @@ fn classify_with(err: &(dyn std::error::Error + 'static), cli: bool) -> Failure 
                     None => f,
                 }
             }
+            MedhaError::InvariantViolation(msg) => Failure::new(
+                "InvariantViolationError",
+                "CORE_INVARIANT_VIOLATED",
+                "core",
+                msg.clone(),
+            ),
             MedhaError::Config(msg) => {
                 Failure::cli("ConfigFileError", "CLI_CONFIG_INVALID", msg.clone())
             }
