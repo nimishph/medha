@@ -29,6 +29,36 @@ pub fn preflight<S: StorePort>(engine: &MedhaEngine<S>, home: &str, now: i64) ->
         }
     }
     let mut report = json!({ "home": home, "asOf": now, "preflight": preflight });
+    // Signals in the log that config.json does not declare. 0.8.0-alpha.1 built ADOPTED,
+    // HEURISTIC and FLAKY in; they are host signals now. Their episodes still fold (each carries
+    // its spec), but new records are refused and the TypeScript engine reads the store as corrupt
+    // until they are registered.
+    let registered: Vec<String> = engine
+        .store()
+        .registries()
+        .signal_specs
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    let mut signals: Vec<(String, usize)> = Vec::new();
+    for e in engine.store().episodes(None, None)? {
+        if let EpisodePayload::Signal { spec, .. } = &e.payload {
+            if registered.is_empty() || registered.contains(&spec.name) {
+                continue;
+            }
+            match signals.iter_mut().find(|(n, _)| n == &spec.name) {
+                Some((_, c)) => *c += 1,
+                None => signals.push((spec.name.clone(), 1)),
+            }
+        }
+    }
+    if !signals.is_empty() {
+        signals.sort();
+        report["unregisteredSignals"] = json!(signals
+            .iter()
+            .map(|(signal, count)| json!({ "signal": signal, "count": count }))
+            .collect::<Vec<_>>());
+    }
     if !counts.is_empty() {
         report["unregisteredKinds"] = json!(counts
             .iter()
@@ -78,6 +108,18 @@ pub fn render_preflight(report: &Value) -> String {
         lines.push(format!(
             "  warning:    Found {count} {} with unregistered kind '{kind}'. Data is safe. Restore '{kind}' to registries or run 'medha maintain prune --kind {kind}'.",
             if count == 1 { "entity" } else { "entities" }
+        ));
+    }
+    for u in report["unregisteredSignals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let signal = u["signal"].as_str().unwrap_or("");
+        let count = u["count"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "  warning:    Found {count} {} with unregistered signal '{signal}'. Data is safe. Add '{signal}' to registries.signalSpecs in config.json to record it again.",
+            if count == 1 { "episode" } else { "episodes" }
         ));
     }
     format!("{}\n", lines.join("\n"))

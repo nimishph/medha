@@ -11,12 +11,18 @@ use serde_json::{json, Value};
 
 use crate::ts_view;
 
-fn key_of(args: &Value) -> EntityKey {
-    EntityKey::new(
+/// The entity a tool call names. A missing or blank `id` is refused: defaulted to "", it would
+/// create or change an entity no other surface can address.
+fn key_of(args: &Value) -> Result<EntityKey, String> {
+    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if id.trim().is_empty() {
+        return Err("Invalid id: expected a non-empty entity id".to_string());
+    }
+    Ok(EntityKey::new(
         args.get("namespace").and_then(|v| v.as_str()).unwrap_or(""),
         args.get("kind").and_then(|v| v.as_str()).unwrap_or("rule"),
-        args.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-    )
+        id,
+    ))
 }
 
 fn str_arg(args: &Value, name: &str) -> Option<String> {
@@ -57,18 +63,21 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// The hint a signal would produce, from a throwaway in-memory replay of the log.
+/// The hints before and after a signal, both from one throwaway in-memory replay of the log, so
+/// the delta is the signal's alone (the replay folds every visible episode, which can differ from
+/// the home's own read, e.g. under `signing.mode: require`).
 fn simulated<S: StorePort>(
     engine: &MedhaEngine<S>,
     key: &EntityKey,
     signal: &str,
     now: i64,
-) -> Result<Value, String> {
+) -> Result<(Value, Value), String> {
     let mut scratch: MedhaEngine<MemoryStore> = MedhaEngine::open_in_memory().map_err(err)?;
     let registries = engine.store().registries().clone();
     scratch.use_registries(&registries);
     let log = engine.store().episodes(None, None).map_err(err)?;
     scratch.store_mut().replace_log(&log).map_err(err)?;
+    let before = ts_view::hint(&scratch, key, now).map_err(err)?;
     scratch
         .record(RecordInput {
             key: key.clone(),
@@ -82,7 +91,8 @@ fn simulated<S: StorePort>(
             case_id: None,
         })
         .map_err(err)?;
-    ts_view::hint(&scratch, key, now).map_err(err)
+    let after = ts_view::hint(&scratch, key, now).map_err(err)?;
+    Ok((before, after))
 }
 
 /// Answer the tools whose TypeScript result differs from the Rust one; `None` leaves the tool to
@@ -134,7 +144,7 @@ pub fn ts_tool<S: StorePort>(
                 .map(|r| r as usize)
                 .unwrap_or(10);
             let report =
-                ts_view::show_report(engine, "", &key_of(args), now, recent).map_err(err)?;
+                ts_view::show_report(engine, "", &key_of(args)?, now, recent).map_err(err)?;
             Ok(report["detail"].clone())
         })(),
         "hints" => (|| {
@@ -144,7 +154,7 @@ pub fn ts_tool<S: StorePort>(
                 .ok_or("Missing 'keys' parameter")?
                 .iter()
                 .map(key_of)
-                .collect();
+                .collect::<Result<_, _>>()?;
             let mut hints = Vec::new();
             let mut unknown = Vec::new();
             for k in &keys {
@@ -158,7 +168,7 @@ pub fn ts_tool<S: StorePort>(
             Ok(json!({ "hints": hints, "unknown": unknown }))
         })(),
         "record_signal" => (|| {
-            let key = key_of(args);
+            let key = key_of(args)?;
             let updater = str_arg(args, "updater");
             if let Some(u) = updater.as_deref() {
                 if !medha::is_builtin_updater(u) {
@@ -169,7 +179,11 @@ pub fn ts_tool<S: StorePort>(
                 .record_with_updater(
                     RecordInput {
                         key: key.clone(),
-                        signal: str_arg(args, "signal").unwrap_or_else(|| "APPLY".to_string()),
+                        // A missing signal is refused, never read as APPLY: a malformed call must not
+                        // write positive evidence.
+                        signal: str_arg(args, "signal")
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or("Invalid signal: expected a registered signal name")?,
                         at: crate::write::parse_timestamp(
                             args.get("at").and_then(|v| v.as_str()),
                             now,
@@ -209,7 +223,7 @@ pub fn ts_tool<S: StorePort>(
             Ok(v)
         })(),
         "propose" => (|| {
-            let key = key_of(args);
+            let key = key_of(args)?;
             let source = str_arg(args, "source")
                 .or_else(|| str_arg(args, "provenance"))
                 .ok_or("Invalid source: expected a non-empty proposal source")?;
@@ -242,10 +256,9 @@ pub fn ts_tool<S: StorePort>(
             }))
         })(),
         "simulate" => (|| {
-            let key = key_of(args);
+            let key = key_of(args)?;
             let signal = str_arg(args, "signal").ok_or("Invalid signal: expected a signal name")?;
-            let before = ts_view::hint(engine, &key, now).map_err(err)?;
-            let after = simulated(engine, &key, &signal, now)?;
+            let (before, after) = simulated(engine, &key, &signal, now)?;
             let delta = after["trustScore"].as_f64().unwrap_or(0.0)
                 - before["trustScore"].as_f64().unwrap_or(0.0);
             Ok(json!({
@@ -287,7 +300,7 @@ pub fn ts_tool<S: StorePort>(
             }))
         })(),
         "record_decision" => (|| {
-            let key = key_of(args);
+            let key = key_of(args)?;
             let condition = str_arg(args, "condition")
                 .ok_or("Invalid condition: expected a non-empty string")?;
             let decision: medha::core::decision::Decision =

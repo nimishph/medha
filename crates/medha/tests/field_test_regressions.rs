@@ -168,3 +168,40 @@ fn policy_reports_calibrated_trust_not_success_ratio() {
     );
     assert!(!outcome.allowed, "minTrust gates on calibrated trust");
 }
+
+#[test]
+fn compact_drops_a_retraction_of_a_spent_retraction() {
+    let mut engine = MedhaEngine::open_in_memory().expect("open");
+    let key = EntityKey::new("", "rule", "r");
+    let now = 200 * DAY;
+    let old = apply(&mut engine, &key, "REJECT_RULE", 10 * DAY);
+    apply(&mut engine, &key, "APPLY", now - DAY);
+    // A recent retraction of the old episode, then a retraction of that retraction.
+    let spent = engine
+        .retract(old, "wrong", now - 100)
+        .expect("retract old")
+        .episode
+        .seq;
+    engine
+        .retract(spent, "undo", now - 50)
+        .expect("retract the retraction");
+    let before = engine.get(&key).expect("get").expect("known");
+
+    engine
+        .compact_older_than(now, None)
+        .expect("compact must not panic");
+
+    let after = engine.get(&key).expect("get").expect("known");
+    assert_eq!(before.evidence.k, after.evidence.k);
+    assert_eq!(before.evidence.n, after.evidence.n);
+    let eps = engine.store().episodes(None, None).expect("episodes");
+    for e in &eps {
+        if let EpisodePayload::Retract { target_seq, .. } = &e.payload {
+            assert!(
+                eps.iter().any(|t| t.seq == *target_seq),
+                "retraction #{} points at a missing seq {target_seq}",
+                e.seq
+            );
+        }
+    }
+}

@@ -19,6 +19,10 @@ pub struct FileDocStore {
     path: PathBuf,
     inner: MemoryStore,
     meta: BTreeMap<String, String>,
+    /// Where the document broke, when it opened corrupt. Only the readable prefix is loaded, and a
+    /// write rewrites the whole document, so writes are refused until a restore (`replace_log`)
+    /// replaces the log: otherwise the unreadable tail would be dropped for good.
+    corrupt_at: Option<u64>,
 }
 
 impl FileDocStore {
@@ -27,6 +31,20 @@ impl FileDocStore {
             path,
             inner: MemoryStore::new(Some(registries)),
             meta: BTreeMap::new(),
+            corrupt_at: None,
+        }
+    }
+
+    fn refuse_if_corrupt(&self) -> Result<(), StoreError> {
+        match self.corrupt_at {
+            None => Ok(()),
+            Some(at_seq) => Err(StoreError::CorruptStore {
+                store_path: self.path.display().to_string(),
+                at_seq,
+                reason: "the document is unreadable from there, and a write would rewrite it \
+                         without that tail; run `medha preflight`, then restore a snapshot"
+                    .to_string(),
+            }),
         }
     }
 
@@ -75,6 +93,59 @@ impl StorePort for FileDocStore {
         self.inner.is_open()
     }
     fn open(&mut self) -> Result<OpenResult, StoreError> {
+        let opened = self.load()?;
+        self.corrupt_at = match &opened {
+            OpenResult::Corrupt { location } => Some(location.at_seq),
+            OpenResult::Ok => None,
+        };
+        Ok(opened)
+    }
+    fn close(&mut self) -> Result<(), StoreError> {
+        self.inner.close()
+    }
+    fn append(&mut self, input: EpisodeInput) -> Result<AppendResult, StoreError> {
+        self.refuse_if_corrupt()?;
+        let r = self.inner.append(input)?;
+        self.persist()?;
+        Ok(r)
+    }
+    fn episodes(
+        &self,
+        after_seq: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Episode>, StoreError> {
+        self.inner.episodes(after_seq, limit)
+    }
+    fn get(&self, key: &EntityKey) -> Result<Option<EntityState>, StoreError> {
+        self.inner.get(key)
+    }
+    fn list(&self) -> Result<Vec<EntityState>, StoreError> {
+        self.inner.list()
+    }
+    fn rebuild(&mut self) -> Result<Vec<EntityState>, StoreError> {
+        self.inner.rebuild()
+    }
+    fn replace_log(&mut self, episodes: &[Episode]) -> Result<ReplaceLogResult, StoreError> {
+        // A restore replaces the whole log, so it is the one write a corrupt document accepts.
+        let r = self.inner.replace_log(episodes)?;
+        self.persist()?;
+        self.corrupt_at = None;
+        Ok(r)
+    }
+    fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.meta.get(key).cloned())
+    }
+    fn set_meta(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.refuse_if_corrupt()?;
+        self.meta.insert(key.to_string(), value.to_string());
+        self.inner.set_meta(key, value)?;
+        self.persist()
+    }
+}
+
+impl FileDocStore {
+    /// Read the document into the in-memory log (see [`StorePort::open`]).
+    fn load(&mut self) -> Result<OpenResult, StoreError> {
         self.inner.open()?;
         if !self.path.exists() {
             return Ok(OpenResult::Ok);
@@ -128,43 +199,6 @@ impl StorePort for FileDocStore {
             Some(seq) => corrupt_at(seq),
             None => OpenResult::Ok,
         })
-    }
-    fn close(&mut self) -> Result<(), StoreError> {
-        self.inner.close()
-    }
-    fn append(&mut self, input: EpisodeInput) -> Result<AppendResult, StoreError> {
-        let r = self.inner.append(input)?;
-        self.persist()?;
-        Ok(r)
-    }
-    fn episodes(
-        &self,
-        after_seq: Option<i64>,
-        limit: Option<usize>,
-    ) -> Result<Vec<Episode>, StoreError> {
-        self.inner.episodes(after_seq, limit)
-    }
-    fn get(&self, key: &EntityKey) -> Result<Option<EntityState>, StoreError> {
-        self.inner.get(key)
-    }
-    fn list(&self) -> Result<Vec<EntityState>, StoreError> {
-        self.inner.list()
-    }
-    fn rebuild(&mut self) -> Result<Vec<EntityState>, StoreError> {
-        self.inner.rebuild()
-    }
-    fn replace_log(&mut self, episodes: &[Episode]) -> Result<ReplaceLogResult, StoreError> {
-        let r = self.inner.replace_log(episodes)?;
-        self.persist()?;
-        Ok(r)
-    }
-    fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
-        Ok(self.meta.get(key).cloned())
-    }
-    fn set_meta(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
-        self.meta.insert(key.to_string(), value.to_string());
-        self.inner.set_meta(key, value)?;
-        self.persist()
     }
 }
 
@@ -421,5 +455,76 @@ impl StorePort for HomeStore {
     }
     fn set_meta(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
         self.port_mut().set_meta(key, value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use medha::core::types::SignalSpec;
+
+    fn apply(id: &str) -> EpisodeInput {
+        EpisodeInput {
+            key: EntityKey::new("", "rule", id),
+            at: 1,
+            author: None,
+            sig: None,
+            payload: EpisodePayload::Signal {
+                spec: SignalSpec {
+                    name: "APPLY".to_string(),
+                    value: 1.0,
+                    counts_as_trial: true,
+                    counts_as_success: true,
+                    description: None,
+                },
+                anchors: None,
+                ensure: true,
+                run_ref: None,
+                note: None,
+                updater: None,
+                weight: None,
+                case_id: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_corrupt_document_refuses_writes_and_keeps_its_tail() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("state.jsonl");
+        let mut store = FileDocStore::new(path.clone(), StoreRegistries::default());
+        store.open().expect("open");
+        store.append(apply("a")).expect("append");
+        store.append(apply("b")).expect("append");
+
+        // Break the second episode: the document now opens corrupt at seq 1.
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+        doc["episodes"][1] = json!({ "broken": true });
+        let broken = serde_json::to_string_pretty(&doc).expect("json");
+        fs::write(&path, &broken).expect("write");
+
+        let mut reopened = FileDocStore::new(path.clone(), StoreRegistries::default());
+        assert!(matches!(
+            reopened.open().expect("open"),
+            OpenResult::Corrupt { .. }
+        ));
+        assert!(
+            reopened.append(apply("c")).is_err(),
+            "write must be refused"
+        );
+        assert!(
+            reopened.set_meta("k", "v").is_err(),
+            "meta write must be refused"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            broken,
+            "tail kept"
+        );
+
+        // A restore replaces the log and lifts the refusal.
+        reopened.replace_log(&[]).expect("restore");
+        reopened.append(apply("c")).expect("append after restore");
     }
 }

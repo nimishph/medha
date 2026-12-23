@@ -230,7 +230,25 @@ impl SyncPort for FileSyncAdapter {
             None => Vec::new(),
             Some(raw) => {
                 let val: serde_json::Value = serde_json::from_str(&raw)?;
-                migrate_snapshot(val)?.episodes.unwrap_or_default()
+                let remote = migrate_snapshot(val)?;
+                match remote.episodes {
+                    Some(eps) if !eps.is_empty() => eps,
+                    // Entity states with no episode log (an older, state-only snapshot) cannot be
+                    // merged episode by episode; overwriting them would drop a teammate's evidence.
+                    _ if !remote.entities.is_empty() => {
+                        return Ok(PushResult {
+                            ok: false,
+                            pushed_count: 0,
+                            commit: None,
+                            error: Some(format!(
+                                "Sync file {} holds {} entity state(s) but no episode log, so a push cannot merge into it without dropping them. Move it aside (keep a copy) before pushing.",
+                                self.file_path.display(),
+                                remote.entities.len()
+                            )),
+                        });
+                    }
+                    _ => Vec::new(),
+                }
             }
         };
         let (entities, episodes) = if remote_episodes.is_empty() {

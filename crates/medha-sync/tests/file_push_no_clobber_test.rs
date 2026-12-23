@@ -86,3 +86,28 @@ fn push_refuses_to_overwrite_unreadable_file() {
     assert!(FileSyncAdapter::new(&file).push(&a, Some(2)).is_err());
     assert_eq!(std::fs::read_to_string(&file).expect("read"), "not json");
 }
+
+#[test]
+fn push_refuses_to_overwrite_a_state_only_snapshot() {
+    let dir = tempdir().expect("tmp");
+    let file = dir.path().join("shared.json");
+    // Write a snapshot that has entity states but no episode log.
+    let mut b = MemoryStore::new(None);
+    b.open().expect("open");
+    b.append(signal("from-b", 1)).expect("append");
+    let state = b.list().expect("list");
+    let doc = serde_json::json!({
+        "schemaVersion": 1,
+        "asOf": 1,
+        "entities": state,
+    });
+    let text = serde_json::to_string(&doc).expect("json");
+    std::fs::write(&file, &text).expect("write");
+
+    let mut a = MemoryStore::new(None);
+    a.open().expect("open");
+    a.append(signal("from-a", 2)).expect("append");
+    let res = FileSyncAdapter::new(&file).push(&a, Some(3)).expect("push");
+    assert!(!res.ok, "a state-only file must not be overwritten");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
+}

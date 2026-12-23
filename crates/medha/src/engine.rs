@@ -1883,7 +1883,7 @@ impl<S: StorePort> MedhaEngine<S> {
         // targets a kept episode is renumbered below; one that targets nothing is dropped.
         let suffix_seqs: std::collections::HashSet<u64> = suffix.iter().map(|e| e.seq).collect();
         let mut spent_on_prefix: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let kept_suffix: Vec<&Episode> = suffix
+        let mut kept_suffix: Vec<&Episode> = suffix
             .iter()
             .filter(|e| match &e.payload {
                 EpisodePayload::Retract { target_seq, .. } => {
@@ -1897,6 +1897,21 @@ impl<S: StorePort> MedhaEngine<S> {
                 _ => true,
             })
             .collect();
+        // A retraction whose target was just dropped (a spent retraction, or one that targets
+        // nothing) goes too: retracting a retraction never changes the fold, so this is
+        // fold-equivalent, and it leaves no retraction pointing at a seq that is gone. Repeat
+        // until nothing more drops, for chains of retractions.
+        loop {
+            let kept: std::collections::HashSet<u64> = kept_suffix.iter().map(|e| e.seq).collect();
+            let before = kept_suffix.len();
+            kept_suffix.retain(|e| match &e.payload {
+                EpisodePayload::Retract { target_seq, .. } => kept.contains(target_seq),
+                _ => true,
+            });
+            if kept_suffix.len() == before {
+                break;
+            }
+        }
 
         let prefix_live: Vec<Episode> = prefix
             .iter()
